@@ -1405,6 +1405,26 @@ export function platformRoutes(db, { getExternalStats = () => ({}), verifyIdenti
     const [rows] = await db.query('SELECT * FROM companies ORDER BY created_at DESC LIMIT 100');
     res.json({ companies: rows.map(companyPublic) });
   });
+  router.post('/admin/companies', anyAdmin, async (req, res) => {
+    const companyName = String(req.body?.company?.companyName || '').trim();
+    const email = emailOf(req.body?.company?.email);
+    const phone = phoneOf(req.body?.company?.phone);
+    const password = String(req.body?.company?.password || '');
+    const businessRegistrationNumber = String(req.body?.company?.businessRegistrationNumber || '').trim().toUpperCase().slice(0, 30);
+    if (!companyName || companyName.length > 120 || !/^\S+@\S+\.\S+$/.test(email) || email.length > 254 || !/^[6-9]\d{9}$/.test(phone)) {
+      return fail(res, 400, 'Enter a company name, valid email address and 10-digit WhatsApp number.');
+    }
+    if (password.length < 12 || password.length > 256) return fail(res, 400, 'The temporary password must be between 12 and 256 characters.');
+    const id = randomUUID();
+    const profile = { companyName, phone, phoneVerified: false, ...(businessRegistrationNumber ? { businessRegistrationNumber } : {}) };
+    try {
+      await db.execute('INSERT INTO companies (id, email, password_hash, company_name, phone, email_verified, phone_verified, profile_json) VALUES (?, ?, ?, ?, ?, FALSE, FALSE, ?)', [id, email, hashPassword(password), companyName, phone, JSON.stringify(profile)]);
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY') return fail(res, 409, 'A company account already exists for this email.');
+      throw error;
+    }
+    res.status(201).json({ company: companyPublic(await companyById(db, id)) });
+  });
   router.patch('/admin/companies/:id', anyAdmin, async (req, res) => {
     const companyName = String(req.body?.company?.companyName || '').trim();
     const email = emailOf(req.body?.company?.email);
@@ -1452,6 +1472,86 @@ export function platformRoutes(db, { getExternalStats = () => ({}), verifyIdenti
     if (!job) return fail(res, 404, 'Opening not found.');
     const [rows] = await db.execute('SELECT application.id, application.created_at, person.name, person.email, person.phone FROM applications application INNER JOIN people person ON person.id = application.person_id WHERE application.job_id = ? ORDER BY application.created_at DESC', [job.id]);
     res.json({ applications: rows.map((row) => ({ id: row.id, name: row.name || '', email: row.email || '', phone: row.phone || '', appliedAt: iso(row.created_at) })) });
+  });
+  router.get('/admin/logs', anyAdmin, async (_req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const [applicationRows, openingRows, happeningRows, registrationRows, externalRegistrationRows] = await Promise.all([
+      db.query(`SELECT application.id, application.created_at, person.name AS applicant_name, person.email AS applicant_email, person.phone AS applicant_phone,
+          job.id AS content_id, job.data_json, job.status, job.deleted_at, job.company_id, job.created_by_admin,
+          company.company_name AS poster_company_name, company.email AS poster_company_email, company.phone AS poster_company_phone,
+          creator.username AS poster_admin_name, creator.email AS poster_admin_email
+        FROM applications application
+        INNER JOIN people person ON BINARY person.id = BINARY application.person_id
+        INNER JOIN jobs job ON BINARY job.id = BINARY application.job_id
+        LEFT JOIN companies company ON BINARY company.id = BINARY job.company_id
+        LEFT JOIN admin_users creator ON BINARY creator.id = BINARY job.created_by_admin
+        ORDER BY application.created_at DESC LIMIT 200`),
+      db.query(`SELECT job.id, job.data_json, job.status, job.created_at, job.reviewed_at, job.rejection_reason, job.deleted_at,
+          job.company_id, job.created_by_admin, company.company_name AS poster_company_name, company.email AS poster_company_email, company.phone AS poster_company_phone,
+          creator.username AS poster_admin_name, creator.email AS poster_admin_email, reviewer.username AS reviewer_name
+        FROM jobs job
+        LEFT JOIN companies company ON BINARY company.id = BINARY job.company_id
+        LEFT JOIN admin_users creator ON BINARY creator.id = BINARY job.created_by_admin
+        LEFT JOIN admin_users reviewer ON BINARY reviewer.id = BINARY job.reviewed_by
+        ORDER BY job.created_at DESC LIMIT 200`),
+      db.query(`SELECT happening.id, happening.data_json, happening.status, happening.created_at, happening.reviewed_at, happening.rejection_reason, happening.deleted_at,
+          happening.company_id, happening.created_by_admin, company.company_name AS poster_company_name, company.email AS poster_company_email, company.phone AS poster_company_phone,
+          creator.username AS poster_admin_name, creator.email AS poster_admin_email, reviewer.username AS reviewer_name
+        FROM events happening
+        LEFT JOIN companies company ON BINARY company.id = BINARY happening.company_id
+        LEFT JOIN admin_users creator ON BINARY creator.id = BINARY happening.created_by_admin
+        LEFT JOIN admin_users reviewer ON BINARY reviewer.id = BINARY happening.reviewed_by
+        ORDER BY happening.created_at DESC LIMIT 200`),
+      db.query(`SELECT registration.id, registration.created_at, registration.event_title, person.name AS attendee_name, person.email AS attendee_email, person.phone AS attendee_phone,
+          happening.id AS content_id, happening.data_json, happening.status, happening.deleted_at, happening.company_id, happening.created_by_admin,
+          company.company_name AS poster_company_name, company.email AS poster_company_email, company.phone AS poster_company_phone,
+          creator.username AS poster_admin_name, creator.email AS poster_admin_email
+        FROM event_registrations registration
+        INNER JOIN events happening ON BINARY registration.event_id = BINARY happening.id
+        LEFT JOIN people person ON BINARY person.id = BINARY registration.person_id
+        LEFT JOIN companies company ON BINARY company.id = BINARY happening.company_id
+        LEFT JOIN admin_users creator ON BINARY creator.id = BINARY happening.created_by_admin
+        ORDER BY registration.created_at DESC LIMIT 200`),
+      db.query(`SELECT registration.id, registration.created_at, registration.event_title, COALESCE(registration.attendee_name, person.name) AS attendee_name, registration.attendee_email, registration.attendee_phone,
+          happening.id AS content_id, happening.data_json, happening.status, happening.deleted_at, happening.company_id, happening.created_by_admin,
+          company.company_name AS poster_company_name, company.email AS poster_company_email, company.phone AS poster_company_phone,
+          creator.username AS poster_admin_name, creator.email AS poster_admin_email
+        FROM event_external_registrations registration
+        INNER JOIN events happening ON BINARY registration.event_id = BINARY happening.id
+        LEFT JOIN people person ON BINARY person.id = BINARY registration.person_id
+        LEFT JOIN companies company ON BINARY company.id = BINARY happening.company_id
+        LEFT JOIN admin_users creator ON BINARY creator.id = BINARY happening.created_by_admin
+        ORDER BY registration.created_at DESC LIMIT 200`),
+    ]);
+    const posterFrom = (row, data = {}) => row.company_id
+      ? { type: 'company', name: row.poster_company_name || data.companyName || data.organizer || 'Company account', email: row.poster_company_email || '', phone: row.poster_company_phone || '' }
+      : row.created_by_admin
+        ? { type: 'admin', name: row.poster_admin_name || 'Admin', email: row.poster_admin_email || '', phone: '' }
+        : { type: data.companyName ? 'company' : 'unknown', name: data.companyName || data.organizer || 'Not recorded', email: '', phone: '' };
+    const postStatus = (row) => row.deleted_at ? 'deleted' : row.status;
+    const logs = [];
+    for (const row of applicationRows[0]) {
+      const data = parseJson(row.data_json) || {};
+      logs.push({ id: `application:${row.id}`, category: 'openings', kind: 'application', action: 'Application submitted', title: data.title || 'Untitled opening', contentId: row.content_id, occurredAt: iso(row.created_at), status: postStatus(row), applicant: { name: row.applicant_name || '', email: row.applicant_email || '', phone: row.applicant_phone || '' }, poster: posterFrom(row, data) });
+    }
+    for (const row of openingRows[0]) {
+      const data = parseJson(row.data_json) || {};
+      logs.push({ id: `opening:${row.id}`, category: 'openings', kind: 'post', action: 'Opening posted', title: data.title || 'Untitled opening', contentId: row.id, occurredAt: iso(row.created_at), status: postStatus(row), reviewedAt: iso(row.reviewed_at), reviewer: row.reviewer_name || '', reason: row.rejection_reason || '', poster: posterFrom(row, data) });
+    }
+    for (const row of happeningRows[0]) {
+      const data = parseJson(row.data_json) || {};
+      logs.push({ id: `happening:${row.id}`, category: 'happenings', kind: 'post', action: 'Happening posted', title: data.title || data.name || 'Untitled happening', contentId: row.id, occurredAt: iso(row.created_at), status: postStatus(row), reviewedAt: iso(row.reviewed_at), reviewer: row.reviewer_name || '', reason: row.rejection_reason || '', organizer: data.organizer || '', poster: posterFrom(row, data) });
+    }
+    for (const row of registrationRows[0]) {
+      const data = parseJson(row.data_json) || {};
+      logs.push({ id: `happening-registration:${row.id}`, category: 'happenings', kind: 'registration', action: 'Registered for happening', title: data.title || row.event_title || 'Happening', contentId: row.content_id, occurredAt: iso(row.created_at), status: postStatus(row), attendee: { name: row.attendee_name || '', email: row.attendee_email || '', phone: row.attendee_phone || '' }, poster: posterFrom(row, data) });
+    }
+    for (const row of externalRegistrationRows[0]) {
+      const data = parseJson(row.data_json) || {};
+      logs.push({ id: `happening-registration:${row.id}`, category: 'happenings', kind: 'registration', action: 'Registered for happening', title: data.title || row.event_title || 'Happening', contentId: row.content_id, occurredAt: iso(row.created_at), status: postStatus(row), attendee: { name: row.attendee_name || '', email: row.attendee_email || '', phone: row.attendee_phone || '' }, poster: posterFrom(row, data) });
+    }
+    logs.sort((a, b) => new Date(b.occurredAt || 0) - new Date(a.occurredAt || 0));
+    res.json({ logs: logs.slice(0, 500) });
   });
   router.get('/admin/events', anyAdmin, async (req, res) => {
     const [rows] = await db.query('SELECT e.*, a.username AS creator_username, co.company_name, (ec.event_id IS NOT NULL) AS clip_available FROM events e LEFT JOIN admin_users a ON a.id = e.created_by_admin LEFT JOIN companies co ON co.id = e.company_id LEFT JOIN event_clips ec ON ec.event_id = e.id WHERE e.deleted_at IS NULL ORDER BY CASE WHEN e.display_order > 0 THEN 0 ELSE 1 END, e.display_order ASC, e.created_at DESC LIMIT 100');
