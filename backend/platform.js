@@ -361,13 +361,13 @@ export async function seedReadOnlySuperAdmin(db) {
   await db.execute("INSERT INTO admin_users (id, username, password_hash, role) VALUES (?, ?, ?, 'super_admin')", [randomUUID(), username, hashPassword(password)]);
 }
 
-export function platformRoutes(db, { getExternalStats = () => ({}), verifyIdentity = verifyGoogleIdentity } = {}) {
+export function platformRoutes(db, { getExternalStats = () => ({}), getFetchedHappenings = async () => [], verifyIdentity = verifyGoogleIdentity } = {}) {
   const router = express.Router();
 
   const updateListingOrder = async (req, res, table, label) => {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((id) => String(id || '').trim()) : [];
-    if (!ids.length || ids.length > 100 || ids.some((id) => !id) || new Set(ids).size !== ids.length) {
-      return fail(res, 400, `Send up to 100 unique ${label} IDs in their public display order.`);
+    if (!ids.length || ids.length > 500 || ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+      return fail(res, 400, `Send up to 500 unique ${label} IDs in their public display order.`);
     }
     const placeholders = ids.map(() => '?').join(', ');
     const connection = await db.getConnection();
@@ -1169,7 +1169,43 @@ export function platformRoutes(db, { getExternalStats = () => ({}), verifyIdenti
     await db.execute('UPDATE jobs SET data_json = ?, expires_at = ? WHERE id = ?', [JSON.stringify(data), mysqlDate(expiresAt), job.id]);
     res.json({ job: { ...jobOwner({ ...job, expires_at: mysqlDate(expiresAt) }), ...data, expiresAt: expiresAt.toISOString() } });
   });
-  router.patch('/admin/events/display-order', anyAdmin, async (req, res) => updateListingOrder(req, res, 'events', 'happening'));
+  router.patch('/admin/events/display-order', anyAdmin, async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((id) => String(id || '').trim()) : [];
+    if (!ids.length || ids.length > 500 || ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+      return fail(res, 400, 'Send up to 500 unique happening IDs in their public display order.');
+    }
+    const fetchedIds = ids.filter((id) => id.startsWith('web-'));
+    if (fetchedIds.some((id) => !/^web-[a-f0-9]{16}$/i.test(id))) return fail(res, 400, 'One or more fetched happening IDs are invalid.');
+    const databaseIds = ids.filter((id) => !id.startsWith('web-'));
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      if (databaseIds.length) {
+        const placeholders = databaseIds.map(() => '?').join(', ');
+        const [rows] = await connection.execute(`SELECT id FROM events WHERE id IN (${placeholders}) AND status = 'approved' AND deleted_at IS NULL FOR UPDATE`, databaseIds);
+        if (rows.length !== databaseIds.length) {
+          await connection.rollback();
+          return fail(res, 404, 'One or more public happenings are no longer available. Refresh the page and try again.');
+        }
+      }
+      const externalRows = ids.flatMap((id, index) => id.startsWith('web-') ? [id, index + 1] : []);
+      if (externalRows.length) {
+        const externalPlaceholders = fetchedIds.map(() => '(?, ?)').join(', ');
+        await connection.execute(`INSERT INTO external_event_orders (event_id, display_order) VALUES ${externalPlaceholders} ON DUPLICATE KEY UPDATE display_order = VALUES(display_order)`, externalRows);
+      }
+      if (databaseIds.length) {
+        const orderCases = databaseIds.map(() => 'WHEN ? THEN ?').join(' ');
+        const databaseValues = ids.flatMap((id, index) => id.startsWith('web-') ? [] : [id, index + 1]);
+        const placeholders = databaseIds.map(() => '?').join(', ');
+        await connection.execute(`UPDATE events SET display_order = CASE id ${orderCases} END WHERE id IN (${placeholders})`, [...databaseValues, ...databaseIds]);
+      }
+      await connection.commit();
+      res.json({ ok: true, orderedIds: ids });
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally { connection.release(); }
+  });
   router.patch('/admin/events/:id', anyAdmin, async (req, res) => {
     const [[event]] = await db.execute('SELECT * FROM events WHERE id = ? AND deleted_at IS NULL', [req.params.id]);
     if (!event) return fail(res, 404, 'Happening not found.');
@@ -1557,6 +1593,17 @@ export function platformRoutes(db, { getExternalStats = () => ({}), verifyIdenti
     const [rows] = await db.query('SELECT e.*, a.username AS creator_username, co.company_name, (ec.event_id IS NOT NULL) AS clip_available FROM events e LEFT JOIN admin_users a ON a.id = e.created_by_admin LEFT JOIN companies co ON co.id = e.company_id LEFT JOIN event_clips ec ON ec.event_id = e.id WHERE e.deleted_at IS NULL ORDER BY CASE WHEN e.display_order > 0 THEN 0 ELSE 1 END, e.display_order ASC, e.created_at DESC LIMIT 100');
     const history = await reviewHistory(db, 'event', rows.map((row) => row.id));
     res.json({ events: rows.map((row) => ({ ...parseJson(row.data_json), id: row.id, companyId: row.company_id || '', companyName: row.company_name || '', createdAt: iso(row.created_at), createdByAdmin: Boolean(row.created_by_admin), creatorUsername: row.creator_username || '', status: row.status, reviewedAt: iso(row.reviewed_at), rejectionReason: row.rejection_reason || '', displayOrder: Number(row.display_order || 0), clipAvailable: Boolean(row.clip_available), reviewHistory: history.get(row.id) || [] })) });
+  });
+  router.get('/admin/events/fetched', anyAdmin, async (req, res) => {
+    const events = await getFetchedHappenings();
+    const ids = events.map((event) => String(event.id || '')).filter((id) => /^web-[a-f0-9]{16}$/i.test(id));
+    const orderById = new Map();
+    if (ids.length) {
+      const placeholders = ids.map(() => '?').join(', ');
+      const [orders] = await db.execute(`SELECT event_id, display_order FROM external_event_orders WHERE event_id IN (${placeholders})`, ids);
+      for (const row of orders) orderById.set(row.event_id, Number(row.display_order || 0));
+    }
+    res.json({ events: events.map((event) => ({ ...event, externalFetched: true, displayOrder: orderById.get(event.id) || 0 })) });
   });
   router.get('/admin/events/:id/clip', anyAdmin, async (req, res) => {
     const [[clip]] = await db.execute('SELECT mime_type, clip FROM event_clips WHERE event_id = ?', [req.params.id]);

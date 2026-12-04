@@ -67,6 +67,11 @@ export async function initializeDatabase(db) {
       INDEX events_company (company_id), INDEX events_status (status),
       FOREIGN KEY (company_id) REFERENCES companies(id)
     )`,
+    `CREATE TABLE IF NOT EXISTS external_event_orders (
+      event_id VARCHAR(100) PRIMARY KEY, display_order INT NOT NULL DEFAULT 0,
+      updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+      INDEX external_event_display_order (display_order)
+    )`,
     `CREATE TABLE IF NOT EXISTS event_clips (
       event_id VARCHAR(100) PRIMARY KEY, mime_type VARCHAR(80) NOT NULL, clip LONGBLOB NOT NULL,
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),

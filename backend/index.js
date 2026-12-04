@@ -893,7 +893,7 @@ import "dotenv/config";
 import cors from "cors";
 import dns from "node:dns";
 import { createHash } from "node:crypto";
-import happenings, { warmHappenings } from "./happenings.js";
+import happenings, { listCachedHappenings, setFetchedEventOrderResolver, warmHappenings } from "./happenings.js";
 import { createDatabase, initializeDatabase } from "./db.js";
 import { platformRoutes, seedSuperAdmin, seedReadOnlySuperAdmin } from "./platform.js";
 
@@ -1705,10 +1705,16 @@ app.get("/api/trends", async (req, res) => {
 async function start() {
   const db = createDatabase();
   await initializeDatabase(db);
+  setFetchedEventOrderResolver(async (ids) => {
+    if (!ids.length) return new Map();
+    const placeholders = ids.map(() => '?').join(', ');
+    const [rows] = await db.execute(`SELECT event_id, display_order FROM external_event_orders WHERE event_id IN (${placeholders})`, ids);
+    return new Map(rows.map((row) => [row.event_id, Number(row.display_order || 0)]));
+  });
   await seedSuperAdmin(db);
   await seedReadOnlySuperAdmin(db);
   editorialDb = db;
-  app.use('/api', platformRoutes(db, { getExternalStats: () => {
+  app.use('/api', platformRoutes(db, { getFetchedHappenings: listCachedHappenings, getExternalStats: () => {
     const trendEntries = [...cache.entries()].filter(([key]) => key.startsWith('trend-'));
     const trendArticles = trendEntries.flatMap(([, value]) => value.data || []);
     const uniqueNews = new Map(trendArticles.map((article) => [article.link || article.id, article]));

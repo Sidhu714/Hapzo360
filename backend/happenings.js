@@ -601,6 +601,33 @@ const store = new Map(); // slug -> { at, slug, missing, events }
 const inflight = new Map(); // slug -> Promise
 const lastAttempt = new Map(); // slug -> timestamp
 const CACHE_VERSION = 2;
+let eventOrderResolver = async () => new Map();
+
+export function setFetchedEventOrderResolver(resolver) {
+  eventOrderResolver = typeof resolver === "function" ? resolver : async () => new Map();
+}
+
+export async function listCachedHappenings() {
+  const entries = new Map(store);
+  try {
+    const files = await fs.readdir(CACHE_DIR);
+    const cacheFiles = files.filter((name) => /^events-[a-z0-9-]+\.json$/i.test(name));
+    const cached = await Promise.all(cacheFiles.map(async (name) => {
+      try { return JSON.parse(await fs.readFile(path.join(CACHE_DIR, name), "utf8")); }
+      catch { return null; }
+    }));
+    for (const entry of cached) if (entry?.slug && Array.isArray(entry.events)) entries.set(entry.slug, entry);
+  } catch { /* no cache directory yet */ }
+
+  const byId = new Map();
+  for (const entry of entries.values()) {
+    for (const event of entry.events || []) {
+      if (!event?.id || !String(event.id).startsWith("web-")) continue;
+      byId.set(event.id, { ...event, externalFetched: true, sourceName: event.sourceName || "External source", fetchedCity: entry.slug });
+    }
+  }
+  return [...byId.values()].sort((a, b) => String(a.date || "").localeCompare(String(b.date || ""))).slice(0, 400);
+}
 
 const cacheFile = (slug) => path.join(CACHE_DIR, `events-${slug}.json`);
 
@@ -699,6 +726,20 @@ export function warmHappenings() {
   setInterval(run, REFRESH_MS).unref?.();
 }
 
+router.get("/all", async (_req, res) => {
+  const events = await listCachedHappenings();
+  const ids = events.map((event) => event.id).filter(Boolean);
+  const savedOrders = ids.length ? await eventOrderResolver(ids) : new Map();
+  res.set("Cache-Control", "no-store").json({
+    events: events.map((event) => ({
+      ...event,
+      displayOrder: Number(savedOrders.get?.(event.id) || savedOrders[event.id] || 0),
+    })),
+    available: true,
+    sources: SOURCES.filter((source) => source.enabled).map((source) => source.name),
+  });
+});
+
 // --------------------------------------------------
 // Route: GET /api/happenings/search?district=Tiruppur&state=Tamil%20Nadu
 // --------------------------------------------------
@@ -748,9 +789,11 @@ router.get("/search", async (req, res) => {
   }
 
   const usedSlug = chosen || candidates[0];
-  res.set("Cache-Control", "public, max-age=300");
+  res.set("Cache-Control", "no-store");
+  const externalIds = entry.events.map((event) => event.id).filter(Boolean);
+  const savedOrders = externalIds.length ? await eventOrderResolver(externalIds) : new Map();
   res.json({
-    events: entry.events,
+    events: entry.events.map((event) => ({ ...event, displayOrder: Number(savedOrders.get?.(event.id) || savedOrders[event.id] || 0) })),
     available: true,
     district,
     city: usedSlug,
